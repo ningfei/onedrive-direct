@@ -14,9 +14,10 @@ import (
 )
 
 const (
-	defaultDriveAPIBase    = "https://api.onedrive.com/v1.0/drives/"
-	defaultPersonalAPIBase = "https://my.microsoftpersonalcontent.com/_api/v2.0/shares/"
-	defaultBadgerTokenURL  = "https://api-badgerp.svc.ms/v1.0/token"
+	defaultDriveAPIBase       = "https://api.onedrive.com/v1.0/drives/"
+	defaultPersonalAPIBase    = "https://my.microsoftpersonalcontent.com/_api/v2.0/shares/"
+	defaultPersonalDrivesBase = "https://my.microsoftpersonalcontent.com/_api/v2.0/drives/"
+	defaultBadgerTokenURL     = "https://api-badgerp.svc.ms/v1.0/token"
 
 	// Public OneDrive web client identifiers used for anonymous Badger token exchange.
 	badgerAppID   = "1141147648"
@@ -42,10 +43,21 @@ type Result struct {
 
 // Resolver resolves OneDrive share links into direct download URLs using public APIs.
 type Resolver struct {
-	HTTPClient      *http.Client
-	DriveAPIBase    string
-	PersonalAPIBase string
-	BadgerTokenURL  string
+	HTTPClient         *http.Client
+	DriveAPIBase       string
+	PersonalAPIBase    string
+	PersonalDrivesBase string
+	BadgerTokenURL     string
+}
+
+type driveItemPayload struct {
+	ID              string          `json:"id"`
+	Name            string          `json:"name"`
+	DownloadURL     string          `json:"@content.downloadUrl"`
+	Folder          json.RawMessage `json:"folder"`
+	ParentReference struct {
+		DriveID string `json:"driveId"`
+	} `json:"parentReference"`
 }
 
 // NewResolver creates a Resolver configured with default Microsoft endpoints.
@@ -54,10 +66,11 @@ func NewResolver(timeout time.Duration) *Resolver {
 		timeout = 30 * time.Second
 	}
 	return &Resolver{
-		HTTPClient:      &http.Client{Timeout: timeout},
-		DriveAPIBase:    defaultDriveAPIBase,
-		PersonalAPIBase: defaultPersonalAPIBase,
-		BadgerTokenURL:  defaultBadgerTokenURL,
+		HTTPClient:         &http.Client{Timeout: timeout},
+		DriveAPIBase:       defaultDriveAPIBase,
+		PersonalAPIBase:    defaultPersonalAPIBase,
+		PersonalDrivesBase: defaultPersonalDrivesBase,
+		BadgerTokenURL:     defaultBadgerTokenURL,
 	}
 }
 
@@ -114,7 +127,18 @@ func ParseShareParams(u *url.URL) (ShareParams, error) {
 
 // Resolve converts a OneDrive share link into a direct download link.
 func (r *Resolver) Resolve(ctx context.Context, rawURL string) (Result, error) {
+	return r.ResolvePath(ctx, rawURL, "")
+}
+
+// ResolvePath converts a OneDrive share link into a direct download link.
+// When relPath is non-empty, it addresses a file relative to a shared folder.
+func (r *Resolver) ResolvePath(ctx context.Context, rawURL, relPath string) (Result, error) {
 	initialURL, err := ValidateURL(rawURL)
+	if err != nil {
+		return Result{}, err
+	}
+
+	encodedPath, err := encodeRelativePath(relPath)
 	if err != nil {
 		return Result{}, err
 	}
@@ -129,45 +153,61 @@ func (r *Resolver) Resolve(ctx context.Context, rawURL string) (Result, error) {
 		return Result{}, err
 	}
 
-	apiURL, err := r.buildAPIURL(params)
-	if err != nil {
-		return Result{}, err
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
-	if err != nil {
-		return Result{}, fmt.Errorf("create API request: %w", err)
-	}
+	var (
+		token   string
+		apiURL  string
+		payload driveItemPayload
+	)
 
 	if params.Redeem != "" {
-		token, err := r.acquireBadgerToken(ctx)
+		token, err = r.acquireBadgerToken(ctx)
 		if err != nil {
 			return Result{}, fmt.Errorf("acquire badger token: %w", err)
 		}
-		req.Header.Set("Authorization", "Badger "+token)
-		req.Header.Set("Prefer", "autoredeem")
-	}
 
-	resp, err := r.httpClient().Do(req)
-	if err != nil {
-		return Result{}, fmt.Errorf("request OneDrive API: %w", err)
-	}
-	defer resp.Body.Close()
+		apiURL, err = r.buildAPIURL(params, "")
+		if err != nil {
+			return Result{}, err
+		}
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return Result{}, fmt.Errorf("OneDrive API returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
-	}
+		payload, err = r.fetchDriveItem(ctx, apiURL, token)
+		if err != nil {
+			return Result{}, err
+		}
 
-	var payload struct {
-		Name        string `json:"name"`
-		DownloadURL string `json:"@content.downloadUrl"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return Result{}, fmt.Errorf("decode OneDrive API response: %w", err)
+		if encodedPath != "" {
+			driveID := payload.ParentReference.DriveID
+			if driveID == "" || payload.ID == "" {
+				return Result{}, errors.New("shared folder metadata missing driveId or item id")
+			}
+			apiURL, err = r.buildPersonalDrivePathURL(driveID, payload.ID, encodedPath)
+			if err != nil {
+				return Result{}, err
+			}
+			payload, err = r.fetchDriveItem(ctx, apiURL, token)
+			if err != nil {
+				return Result{}, err
+			}
+		}
+	} else {
+		apiURL, err = r.buildAPIURL(params, encodedPath)
+		if err != nil {
+			return Result{}, err
+		}
+
+		payload, err = r.fetchDriveItem(ctx, apiURL, "")
+		if err != nil {
+			return Result{}, err
+		}
 	}
 
 	if payload.DownloadURL == "" {
+		if len(payload.Folder) > 0 {
+			if encodedPath == "" {
+				return Result{}, errors.New("shared link points to a folder; specify a file with -p/-path")
+			}
+			return Result{}, fmt.Errorf("path %q points to a folder, not a file", strings.TrimSpace(relPath))
+		}
 		return Result{}, errors.New("API response missing @content.downloadUrl")
 	}
 
@@ -178,6 +218,34 @@ func (r *Resolver) Resolve(ctx context.Context, rawURL string) (Result, error) {
 		FileName:    payload.Name,
 		DownloadURL: payload.DownloadURL,
 	}, nil
+}
+
+func (r *Resolver) fetchDriveItem(ctx context.Context, apiURL, badgerToken string) (driveItemPayload, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
+	if err != nil {
+		return driveItemPayload{}, fmt.Errorf("create API request: %w", err)
+	}
+	if badgerToken != "" {
+		req.Header.Set("Authorization", "Badger "+badgerToken)
+		req.Header.Set("Prefer", "autoredeem")
+	}
+
+	resp, err := r.httpClient().Do(req)
+	if err != nil {
+		return driveItemPayload{}, fmt.Errorf("request OneDrive API: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return driveItemPayload{}, fmt.Errorf("OneDrive API returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+	}
+
+	var payload driveItemPayload
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return driveItemPayload{}, fmt.Errorf("decode OneDrive API response: %w", err)
+	}
+	return payload, nil
 }
 
 func (r *Resolver) httpClient() *http.Client {
@@ -206,7 +274,7 @@ func (r *Resolver) followRedirects(ctx context.Context, target *url.URL) (*url.U
 	return target, nil
 }
 
-func (r *Resolver) buildAPIURL(p ShareParams) (string, error) {
+func (r *Resolver) buildAPIURL(p ShareParams, encodedRelPath string) (string, error) {
 	if p.Redeem != "" {
 		base := r.PersonalAPIBase
 		if base == "" {
@@ -226,7 +294,12 @@ func (r *Resolver) buildAPIURL(p ShareParams) (string, error) {
 		base += "/"
 	}
 
-	u, err := url.Parse(base + url.PathEscape(p.CID) + "/items/" + url.PathEscape(p.ResID))
+	raw := base + url.PathEscape(p.CID) + "/items/" + url.PathEscape(p.ResID)
+	if encodedRelPath != "" {
+		raw += ":/" + encodedRelPath + ":"
+	}
+
+	u, err := url.Parse(raw)
 	if err != nil {
 		return "", fmt.Errorf("build drive API URL: %w", err)
 	}
@@ -236,6 +309,45 @@ func (r *Resolver) buildAPIURL(p ShareParams) (string, error) {
 		u.RawQuery = q.Encode()
 	}
 	return u.String(), nil
+}
+
+func (r *Resolver) buildPersonalDrivePathURL(driveID, itemID, encodedRelPath string) (string, error) {
+	base := r.PersonalDrivesBase
+	if base == "" {
+		base = defaultPersonalDrivesBase
+	}
+	if !strings.HasSuffix(base, "/") {
+		base += "/"
+	}
+	return base + url.PathEscape(driveID) + "/items/" + url.PathEscape(itemID) + ":/" + encodedRelPath + ":", nil
+}
+
+func encodeRelativePath(relPath string) (string, error) {
+	trimmed := strings.TrimSpace(relPath)
+	if trimmed == "" {
+		return "", nil
+	}
+	trimmed = strings.ReplaceAll(trimmed, "\\", "/")
+	trimmed = strings.Trim(trimmed, "/")
+	if trimmed == "" {
+		return "", errors.New("invalid relative path")
+	}
+
+	rawSegments := strings.Split(trimmed, "/")
+	encoded := make([]string, 0, len(rawSegments))
+	for _, seg := range rawSegments {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			return "", fmt.Errorf("invalid relative path %q: parent traversal is not allowed", relPath)
+		}
+		encoded = append(encoded, url.PathEscape(seg))
+	}
+	if len(encoded) == 0 {
+		return "", errors.New("invalid relative path")
+	}
+	return strings.Join(encoded, "/"), nil
 }
 
 func (r *Resolver) acquireBadgerToken(ctx context.Context) (string, error) {

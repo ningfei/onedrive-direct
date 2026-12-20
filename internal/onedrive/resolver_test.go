@@ -81,6 +81,34 @@ func TestParseShareParams(t *testing.T) {
 	}
 }
 
+func TestEncodeRelativePath(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		want    string
+		wantErr bool
+	}{
+		{name: "empty", input: "  ", want: ""},
+		{name: "simple file", input: "archive.zip", want: "archive.zip"},
+		{name: "nested with spaces and symbols", input: "/sub folder/my file #1 (50%).zip/", want: "sub%20folder/my%20file%20%231%20%2850%25%29.zip"},
+		{name: "windows separators", input: `data\nested\file.bin`, want: "data/nested/file.bin"},
+		{name: "parent traversal rejected", input: "../secret.txt", wantErr: true},
+		{name: "only slashes rejected", input: "///", wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := encodeRelativePath(tc.input)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("encodeRelativePath(%q) error = %v, wantErr %v", tc.input, err, tc.wantErr)
+			}
+			if !tc.wantErr && got != tc.want {
+				t.Fatalf("encodeRelativePath(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestResolveRedeemFlow(t *testing.T) {
 	var badgerCalled, shareAPICalled bool
 
@@ -119,10 +147,11 @@ func TestResolveRedeemFlow(t *testing.T) {
 	defer srv.Close()
 
 	resolver := &Resolver{
-		HTTPClient:      rewriteHostClient(srv),
-		DriveAPIBase:    srv.URL + "/v1.0/drives/",
-		PersonalAPIBase: srv.URL + "/_api/v2.0/shares/",
-		BadgerTokenURL:  srv.URL + "/v1.0/token",
+		HTTPClient:         rewriteHostClient(srv),
+		DriveAPIBase:       srv.URL + "/v1.0/drives/",
+		PersonalAPIBase:    srv.URL + "/_api/v2.0/shares/",
+		PersonalDrivesBase: srv.URL + "/_api/v2.0/drives/",
+		BadgerTokenURL:     srv.URL + "/v1.0/token",
 	}
 
 	res, err := resolver.Resolve(context.Background(), "https://1drv.ms/short")
@@ -137,6 +166,67 @@ func TestResolveRedeemFlow(t *testing.T) {
 	}
 }
 
+func TestResolveRedeemFolderWithPath(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/folder", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/landing?redeem=FOLDERREDEEM", http.StatusFound)
+	})
+	mux.HandleFunc("/landing", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/v1.0/token", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{"token": "mock-folder-token"})
+	})
+	mux.HandleFunc("/_api/v2.0/shares/u!FOLDERREDEEM/driveitem", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":     "DRIVE1!FOLDER9",
+			"name":   "shared-root",
+			"folder": map[string]any{"childCount": 3},
+			"parentReference": map[string]string{
+				"driveId": "DRIVE1",
+			},
+		})
+	})
+	mux.HandleFunc("/_api/v2.0/drives/", func(w http.ResponseWriter, r *http.Request) {
+		wantRaw := "/_api/v2.0/drives/DRIVE1/items/DRIVE1%21FOLDER9:/sub/my%20file%231.zip:"
+		if r.URL.EscapedPath() != wantRaw {
+			t.Errorf("EscapedPath = %q, want %q", r.URL.EscapedPath(), wantRaw)
+		}
+		if got := r.Header.Get("Authorization"); got != "Badger mock-folder-token" {
+			t.Errorf("Authorization = %q, want Badger token", got)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"name":                 "my file#1.zip",
+			"@content.downloadUrl": "https://download.example.com/sub/my-file-1.zip",
+		})
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	resolver := &Resolver{
+		HTTPClient:         rewriteHostClient(srv),
+		DriveAPIBase:       srv.URL + "/v1.0/drives/",
+		PersonalAPIBase:    srv.URL + "/_api/v2.0/shares/",
+		PersonalDrivesBase: srv.URL + "/_api/v2.0/drives/",
+		BadgerTokenURL:     srv.URL + "/v1.0/token",
+	}
+
+	res, err := resolver.ResolvePath(context.Background(), "https://1drv.ms/folder", "sub/my file#1.zip")
+	if err != nil {
+		t.Fatalf("ResolvePath() failed: %v", err)
+	}
+	if res.FileName != "my file#1.zip" || res.DownloadURL != "https://download.example.com/sub/my-file-1.zip" {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+
+	// Without -p, a folder link should return a clear folder error.
+	_, err = resolver.Resolve(context.Background(), "https://1drv.ms/folder")
+	if err == nil || !strings.Contains(err.Error(), "-p/-path") {
+		t.Fatalf("expected folder hint error, got: %v", err)
+	}
+}
+
 func TestResolveLegacyDriveFlow(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/legacy", func(w http.ResponseWriter, r *http.Request) {
@@ -145,14 +235,24 @@ func TestResolveLegacyDriveFlow(t *testing.T) {
 	mux.HandleFunc("/landing", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	mux.HandleFunc("/v1.0/drives/CID1/items/CID1!ITEM2", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/v1.0/drives/", func(w http.ResponseWriter, r *http.Request) {
 		if got := r.URL.Query().Get("authkey"); got != "!KEY" {
 			t.Errorf("authkey = %q, want !KEY", got)
 		}
-		_ = json.NewEncoder(w).Encode(map[string]string{
-			"name":                 "report.pdf",
-			"@content.downloadUrl": "https://download.example.com/report.pdf",
-		})
+		switch r.URL.EscapedPath() {
+		case "/v1.0/drives/CID1/items/CID1%21ITEM2":
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"name":                 "report.pdf",
+				"@content.downloadUrl": "https://download.example.com/report.pdf",
+			})
+		case "/v1.0/drives/CID1/items/CID1%21ITEM2:/nested/data.bin:":
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"name":                 "data.bin",
+				"@content.downloadUrl": "https://download.example.com/nested/data.bin",
+			})
+		default:
+			http.NotFound(w, r)
+		}
 	})
 
 	srv := httptest.NewServer(mux)
@@ -171,6 +271,14 @@ func TestResolveLegacyDriveFlow(t *testing.T) {
 	}
 	if res.FileName != "report.pdf" || res.DownloadURL != "https://download.example.com/report.pdf" {
 		t.Fatalf("unexpected result: %+v", res)
+	}
+
+	res2, err := resolver.ResolvePath(context.Background(), "https://1drv.ms/legacy", "nested/data.bin")
+	if err != nil {
+		t.Fatalf("ResolvePath() failed: %v", err)
+	}
+	if res2.FileName != "data.bin" || res2.DownloadURL != "https://download.example.com/nested/data.bin" {
+		t.Fatalf("unexpected result: %+v", res2)
 	}
 }
 

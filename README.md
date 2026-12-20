@@ -17,6 +17,12 @@ A lightweight CLI tool (`odl`) that resolves OneDrive shared links (`1drv.ms` an
 odl "https://1drv.ms/..." "https://1drv.ms/..."
 ```
 
+### Resolve a file inside a shared folder
+
+```bash
+odl -p "subdir/example.zip" "https://1drv.ms/f/..."
+```
+
 ### Pipe from stdin
 
 ```bash
@@ -46,6 +52,7 @@ Example output:
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `-j`, `-json` | `false` | Output resolved metadata as JSON |
+| `-p`, `-path` | `""` | Relative file path inside a shared folder |
 | `-t`, `-timeout` | `30s` | HTTP request timeout |
 | `-v`, `-version` | `false` | Print version |
 

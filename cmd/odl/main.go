@@ -18,6 +18,7 @@ var version = "dev"
 
 type cliOptions struct {
 	jsonOutput bool
+	relPath    string
 	timeout    time.Duration
 }
 
@@ -27,6 +28,8 @@ func main() {
 
 	flag.BoolVar(&opts.jsonOutput, "json", false, "output resolved metadata as JSON")
 	flag.BoolVar(&opts.jsonOutput, "j", false, "output resolved metadata as JSON (shorthand)")
+	flag.StringVar(&opts.relPath, "path", "", "relative file path inside a shared folder")
+	flag.StringVar(&opts.relPath, "p", "", "relative file path inside a shared folder (shorthand)")
 	flag.DurationVar(&opts.timeout, "timeout", 30*time.Second, "HTTP request timeout")
 	flag.DurationVar(&opts.timeout, "t", 30*time.Second, "HTTP request timeout (shorthand)")
 	flag.BoolVar(&showVersion, "version", false, "print version")
@@ -37,6 +40,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "Resolve OneDrive shared links (1drv.ms / onedrive.live.com) to direct download URLs.")
 		fmt.Fprintln(os.Stderr, "\nFlags:")
 		fmt.Fprintln(os.Stderr, "  -j, -json               output resolved metadata as JSON")
+		fmt.Fprintln(os.Stderr, "  -p, -path path          relative file path inside a shared folder")
 		fmt.Fprintln(os.Stderr, "  -t, -timeout duration   HTTP request timeout (default 30s)")
 		fmt.Fprintln(os.Stderr, "  -v, -version            print version")
 	}
@@ -101,7 +105,7 @@ func main() {
 }
 
 func processURL(ctx context.Context, resolver *onedrive.Resolver, rawURL string, opts cliOptions, interactive bool, stdout, stderr io.Writer) bool {
-	res, err := resolver.Resolve(ctx, rawURL)
+	res, err := resolver.ResolvePath(ctx, rawURL, opts.relPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "error [%s]: %v\n", rawURL, err)
 		return false
