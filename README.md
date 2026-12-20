@@ -58,11 +58,14 @@ Example output:
 
 Errors are written to `stderr`, and `odl` exits with a non-zero status code if any link fails to resolve.
 
-## Build & Test
+## Install & Build
 
 Requires Go 1.24+.
 
 ```bash
+# Install directly
+go install github.com/ningfei/onedrive-direct/cmd/odl@latest
+
 # Run tests
 go test -v ./...
 

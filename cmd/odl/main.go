@@ -8,13 +8,77 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime/debug"
 	"strings"
 	"time"
 
-	"onedrive-direct/internal/onedrive"
+	"github.com/ningfei/onedrive-direct/internal/onedrive"
 )
 
 var version = "dev"
+
+func resolveVersion() string {
+	if version != "" && version != "dev" {
+		return version
+	}
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "dev"
+	}
+	if v := info.Main.Version; v != "" && v != "(devel)" && !isPseudoVersion(v) {
+		return v
+	}
+
+	var rev string
+	var modified bool
+	for _, s := range info.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			rev = s.Value
+		case "vcs.modified":
+			modified = s.Value == "true"
+		}
+	}
+	if rev == "" {
+		return "dev"
+	}
+	if len(rev) > 7 {
+		rev = rev[:7]
+	}
+	if modified {
+		return "dev-" + rev + "-dirty"
+	}
+	return "dev-" + rev
+}
+
+func isPseudoVersion(v string) bool {
+	if i := strings.IndexByte(v, '+'); i >= 0 {
+		v = v[:i]
+	}
+	lastDash := strings.LastIndexByte(v, '-')
+	if lastDash < 15 || len(v)-lastDash-1 != 12 {
+		return false
+	}
+	rev := v[lastDash+1:]
+	for i := 0; i < len(rev); i++ {
+		c := rev[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	tsStart := lastDash - 14
+	sep := v[tsStart-1]
+	if sep != '-' && sep != '.' {
+		return false
+	}
+	ts := v[tsStart:lastDash]
+	for i := 0; i < len(ts); i++ {
+		if ts[i] < '0' || ts[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
 
 type cliOptions struct {
 	jsonOutput bool
@@ -47,7 +111,7 @@ func main() {
 	flag.Parse()
 
 	if showVersion {
-		fmt.Fprintln(os.Stdout, version)
+		fmt.Fprintln(os.Stdout, resolveVersion())
 		return
 	}
 
